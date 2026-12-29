@@ -3,10 +3,10 @@ import { z } from 'zod'
 /**
  * Privacy regulation contract, modeled on Segment's Deletion and Suppression API.
  *
- * OpenTrack is stateless, so only `DELETE_ONLY` is supported: the regulation is
- * executed synchronously against every configured destination and nothing is
- * remembered afterwards. Suppression-style regulations require durable state
- * and are rejected.
+ * Only `DELETE_ONLY` is supported: the regulation is executed at once against
+ * every configured destination, and retried in the background if it can't finish
+ * yet. OpenTrack keeps no suppression list, so suppression-style regulations are
+ * rejected.
  */
 
 export const REGULATION_TYPES = ['DELETE_ONLY'] as const

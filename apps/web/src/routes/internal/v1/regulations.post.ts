@@ -1,17 +1,13 @@
 import { createRegulationRequestSchema } from '@app/spec'
 import { defineEventHandler, readBody } from 'h3'
+import { start } from 'workflow/api'
 
 import { privacyRegulationService } from '@/integrations'
 import type { RegulationService } from '@/privacy/regulation-service'
 import { validatePrivacyAuthorization } from '@/utils/privacy-auth'
+import { finishRegulationWorkflow } from '@/workflows/finish-regulation'
 
-/**
- * BigQuery's streaming buffer usually drains within minutes but can take up to
- * ~90. Deletion is idempotent, so callers simply retry until FINISHED.
- */
-export const REGULATION_RETRY_AFTER_SECONDS = 30 * 60
-
-/** Segment regulation types that need durable state OpenTrack intentionally does not have. */
+/** Segment regulation types that need a suppression list, which OpenTrack intentionally does not keep. */
 const STATEFUL_REGULATION_TYPES = new Set([
   'SUPPRESS_WITH_DELETE',
   'SUPPRESS_ONLY',
@@ -23,14 +19,18 @@ const STATEFUL_REGULATION_TYPES = new Set([
 
 type PrivacyRegulator = Pick<RegulationService, 'deleteUsers'>
 
+/** Hands an unfinished deletion to a durable background retry. */
+type FinishLater = (subjectIds: string[]) => Promise<unknown>
+
 /**
  * POST /internal/v1/regulations
  *
- * Creates and synchronously executes a DELETE_ONLY regulation, modeled on
- * Segment's Deletion and Suppression API. See the README for the contract.
- * Exported as a factory so route tests can inject a regulation service.
+ * Executes a DELETE_ONLY regulation, modeled on Segment's Deletion and
+ * Suppression API. A deletion that cannot finish now is accepted as RUNNING and
+ * retried in the background, so callers send it once. See the README for the
+ * contract. Exported as a factory so route tests can inject its dependencies.
  */
-export function createRegulationsHandler(regulationService: PrivacyRegulator) {
+export function createRegulationsHandler(regulationService: PrivacyRegulator, finishLater: FinishLater) {
   return defineEventHandler(async (event) => {
     const authorization = validatePrivacyAuthorization(event.node.req.headers.authorization)
     if (authorization === 'misconfigured') {
@@ -62,7 +62,7 @@ export function createRegulationsHandler(regulationService: PrivacyRegulator) {
     if (typeof regulationType === 'string' && STATEFUL_REGULATION_TYPES.has(regulationType)) {
       event.node.res.statusCode = 400
       return {
-        error: 'OpenTrack is stateless and supports only DELETE_ONLY regulations',
+        error: 'OpenTrack keeps no suppression list and supports only DELETE_ONLY regulations',
         type: 'not_supported_error',
       }
     }
@@ -82,21 +82,19 @@ export function createRegulationsHandler(regulationService: PrivacyRegulator) {
         destinations: result.destinations,
       }
 
-      switch (result.status) {
-        case 'FINISHED':
-          return response
-        case 'RUNNING':
-          event.node.res.statusCode = 202
-          event.node.res.setHeader('Retry-After', String(REGULATION_RETRY_AFTER_SECONDS))
-          return response
-        case 'NOT_SUPPORTED':
-          event.node.res.statusCode = 501
-          return response
-        default:
-          // FAILED / PARTIAL_SUCCESS: the caller retries; deletion is idempotent.
-          event.node.res.statusCode = 502
-          return response
+      if (result.status === 'FINISHED') {
+        return response
       }
+      if (result.status === 'NOT_SUPPORTED') {
+        event.node.res.statusCode = 501
+        return response
+      }
+
+      // RUNNING, FAILED and PARTIAL_SUCCESS all become RUNNING: OpenTrack has
+      // taken over the retries, and `destinations` still says which ones failed.
+      await finishLater(validation.data.subjectIds)
+      event.node.res.statusCode = 202
+      return { ...response, status: 'RUNNING' as const }
     } catch (error) {
       console.error('Privacy regulation failed', {
         errorType: error instanceof Error ? error.constructor.name : typeof error,
@@ -107,4 +105,6 @@ export function createRegulationsHandler(regulationService: PrivacyRegulator) {
   })
 }
 
-export default createRegulationsHandler(privacyRegulationService)
+export default createRegulationsHandler(privacyRegulationService, (subjectIds) =>
+  start(finishRegulationWorkflow, [subjectIds])
+)
