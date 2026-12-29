@@ -24,15 +24,17 @@ export interface RegulationResult {
   subjectType: 'USER_ID'
   /**
    * Overall regulation outcome. `FINISHED` means every deletion-capable
-   * destination deleted the subjects' current data. `RUNNING` means the same
-   * request should be retried after `retryAfterSeconds` (deletion is
-   * idempotent). `FAILED` and `PARTIAL_SUCCESS` mean at least one destination
-   * failed and the request should be retried. `NOT_SUPPORTED` means no
-   * configured destination can delete users.
+   * destination deleted the subjects' current data. `RUNNING` means the
+   * deployment accepted the deletion and retries it in the background, so there is
+   * nothing to resend. `NOT_SUPPORTED` means no configured destination can delete users.
+   *
+   * Deployments older than the background retry leave it to the caller: they
+   * return `RUNNING` with `retryAfterSeconds`, `FAILED` or `PARTIAL_SUCCESS`,
+   * and the same request should then be sent again (deletion is idempotent).
    */
   status: RegulationStatus
   destinations: DestinationRegulationReport[]
-  /** Present when `status` is `RUNNING`: seconds to wait before retrying. */
+  /** Present only when an older deployment asks the caller to retry: seconds to wait first. */
   retryAfterSeconds?: number
 }
 
@@ -110,7 +112,7 @@ function parseRegulationBody(body: unknown): Pick<RegulationResult, 'status' | '
 }
 
 /**
- * Creates and synchronously executes a `DELETE_ONLY` regulation.
+ * Creates a `DELETE_ONLY` regulation, which the deployment executes at once.
  *
  * Returns the regulation result for every well-formed outcome, including
  * `FAILED`, `PARTIAL_SUCCESS`, and `NOT_SUPPORTED` — branch on
@@ -164,7 +166,9 @@ export async function createRegulation(options: CreateRegulationOptions): Promis
     }
     if (response.status === 202) {
       const retryAfter = Number.parseInt(response.headers.get('retry-after') ?? '', 10)
-      result.retryAfterSeconds = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 1800
+      if (Number.isFinite(retryAfter) && retryAfter > 0) {
+        result.retryAfterSeconds = retryAfter
+      }
     }
     return result
   }

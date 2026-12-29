@@ -1,7 +1,7 @@
 import { createApp, toWebHandler } from 'h3'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { createRegulationsHandler, REGULATION_RETRY_AFTER_SECONDS } from '../../routes/internal/v1/regulations.post'
+import { createRegulationsHandler } from '../../routes/internal/v1/regulations.post'
 import type { RegulationResult } from '../regulation-service'
 
 const endpoint = 'http://localhost/internal/v1/regulations'
@@ -16,8 +16,9 @@ function createRoute(result: RegulationResult | Error) {
   const service = {
     deleteUsers: result instanceof Error ? vi.fn().mockRejectedValue(result) : vi.fn().mockResolvedValue(result),
   }
-  const app = createApp().use('/internal/v1/regulations', createRegulationsHandler(service))
-  return { route: toWebHandler(app), service }
+  const finishLater = vi.fn().mockResolvedValue(undefined)
+  const app = createApp().use('/internal/v1/regulations', createRegulationsHandler(service, finishLater))
+  return { route: toWebHandler(app), service, finishLater }
 }
 
 function request(
@@ -51,7 +52,7 @@ describe('POST /internal/v1/regulations', () => {
   })
 
   it('executes a DELETE_ONLY regulation and echoes the regulation contract', async () => {
-    const { route, service } = createRoute(finished)
+    const { route, service, finishLater } = createRoute(finished)
 
     const response = await request(route)
 
@@ -63,47 +64,47 @@ describe('POST /internal/v1/regulations', () => {
       destinations: finished.destinations,
     })
     expect(service.deleteUsers).toHaveBeenCalledWith(['user_12345'])
+    expect(finishLater).not.toHaveBeenCalled()
   })
 
-  it('returns 202 with Retry-After while a destination is still settling', async () => {
-    const { route } = createRoute({
-      status: 'RUNNING',
-      destinations: [
-        { name: 'bigquery', status: 'RUNNING' },
-        { name: 'customerio', status: 'FINISHED' },
-      ],
-    })
+  it.each([
+    ['RUNNING', 'RUNNING'],
+    ['PARTIAL_SUCCESS', 'FAILED'],
+    ['FAILED', 'FAILED'],
+  ] as const)('accepts a %s deletion as RUNNING and finishes it later', async (status, bigqueryStatus) => {
+    const destinations = [{ name: 'bigquery', status: bigqueryStatus }]
+    const { route, finishLater } = createRoute({ status, destinations })
 
     const response = await request(route)
 
     expect(response.status).toBe(202)
-    expect(response.headers.get('retry-after')).toBe(String(REGULATION_RETRY_AFTER_SECONDS))
+    expect(response.headers.get('retry-after')).toBeNull()
+    await expect(response.json()).resolves.toMatchObject({ status: 'RUNNING', destinations })
+    expect(finishLater).toHaveBeenCalledExactlyOnceWith(['user_12345'])
+  })
+
+  it('does not claim a deletion is running when the retry could not be started', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const { route, finishLater } = createRoute({
+      status: 'RUNNING',
+      destinations: [{ name: 'bigquery', status: 'RUNNING' }],
+    })
+    finishLater.mockRejectedValue(new Error('workflow unavailable'))
+
+    const response = await request(route)
+
+    expect(response.status).toBe(503)
   })
 
   it('returns 501 when no configured destination supports deletion', async () => {
-    const { route } = createRoute({
+    const { route, finishLater } = createRoute({
       status: 'NOT_SUPPORTED',
       destinations: [{ name: 'webhook', status: 'NOT_SUPPORTED' }],
     })
 
     const response = await request(route)
     expect(response.status).toBe(501)
-  })
-
-  it('returns 502 with per-destination statuses when deletion partially fails', async () => {
-    const { route } = createRoute({
-      status: 'PARTIAL_SUCCESS',
-      destinations: [
-        { name: 'bigquery', status: 'FAILED' },
-        { name: 'customerio', status: 'FINISHED' },
-      ],
-    })
-
-    const response = await request(route)
-
-    expect(response.status).toBe(502)
-    const body = (await response.json()) as { status: string }
-    expect(body.status).toBe('PARTIAL_SUCCESS')
+    expect(finishLater).not.toHaveBeenCalled()
   })
 
   it('rejects requests without the bearer secret before touching the service', async () => {
@@ -132,7 +133,7 @@ describe('POST /internal/v1/regulations', () => {
 
     expect(response.status).toBe(400)
     await expect(response.json()).resolves.toEqual({
-      error: 'OpenTrack is stateless and supports only DELETE_ONLY regulations',
+      error: 'OpenTrack keeps no suppression list and supports only DELETE_ONLY regulations',
       type: 'not_supported_error',
     })
     expect(service.deleteUsers).not.toHaveBeenCalled()

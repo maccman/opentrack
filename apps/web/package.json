@@ -21,7 +21,8 @@
     "@integrations/webhook": "workspace:^",
     "@vercel/functions": "^3.3.6",
     "h3": "~1.15.4",
-    "pino": "^10.2.1"
+    "pino": "^10.2.1",
+    "workflow": "^5.13.2"
   },
   "devDependencies": {
     "@types/analytics-node": "^3.1.14",

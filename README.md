@@ -170,9 +170,9 @@ Follow these steps to set up and run your own instance of OpenTrack.
 
 OpenTrack supports GDPR/CCPA-style user deletion through an internal endpoint modeled on
 [Segment's Deletion and Suppression API](https://docs.segmentapis.com/tag/Deletion-and-Suppression/).
-Because OpenTrack is stateless, only `DELETE_ONLY` regulations are supported: the request is executed
-synchronously against every configured destination, nothing is remembered afterwards, and events that
-arrive later recreate the user. Suppression requires durable state and is intentionally not offered.
+Only `DELETE_ONLY` regulations are supported: the request is executed at once against every configured
+destination, and a deletion that can't finish yet is retried in the background. OpenTrack keeps no
+suppression list, so events that arrive after the deletion recreate the user.
 
 ```bash
 curl -X POST https://your-deployment.vercel.app/internal/v1/regulations \
@@ -198,11 +198,20 @@ Subject ids are the same arbitrary strings (up to 255 characters) the ingestion 
 ```
 
 - `200 FINISHED` — every deletion-capable destination deleted the subjects' current data.
-- `202 RUNNING` (with `Retry-After`) — BigQuery rows are still in the streaming buffer; retry the same
-  request later. Deletion is idempotent.
-- `502 FAILED` / `PARTIAL_SUCCESS` — one or more destinations failed; retry.
+- `202 RUNNING` — accepted but not finished: BigQuery can't delete rows written in the last 30 minutes,
+  or a destination failed (`destinations` says which). OpenTrack retries it, so don't send it again.
 - `501 NOT_SUPPORTED` — no configured destination supports deletion (for example, only the generic
   webhook is configured). Destinations that cannot delete are always reported, never silently skipped.
+- `503` — `OPENTRACK_SECRET` is missing or too weak, or the deletion was neither finished nor handed to
+  the background retry. Send it again once that is fixed.
+
+The background retry is a [Vercel Workflow](https://vercel.com/docs/workflow) that repeats the deletion
+every 30 minutes, up to 6 times. If it still hasn't finished, the run is marked failed and
+`Privacy regulation did not finish; giving up` is logged with the run id; the run's input holds the
+subject ids. The Vercel project needs **Enable access to System Environment Variables** turned on
+(Settings → Environment Variables); without it a retry can't start and the endpoint answers `503`. On
+other hosts, configure a durable [Workflow world](https://workflow-sdk.dev/docs/deploying) or pending
+retries may not survive a restart.
 
 What deletion covers, per destination:
 

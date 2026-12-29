@@ -60,7 +60,7 @@ describe('createRegulation', () => {
     })
   })
 
-  it('surfaces RUNNING with the Retry-After hint', async () => {
+  it('surfaces the Retry-After hint from a deployment that leaves retries to the caller', async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValue(
@@ -77,14 +77,13 @@ describe('createRegulation', () => {
     expect(result.retryAfterSeconds).toBe(1800)
   })
 
-  it('falls back to a default retry hint when the header is missing or invalid', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue(jsonResponse(202, { status: 'RUNNING', destinations: [] }, { 'Retry-After': 'soon' }))
+  it('gives no retry hint when the deployment sends none', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(202, { status: 'RUNNING', destinations: [] }))
 
     const result = await createRegulation(options({ fetch: fetchMock }))
 
-    expect(result.retryAfterSeconds).toBe(1800)
+    expect(result.status).toBe('RUNNING')
+    expect(result.retryAfterSeconds).toBeUndefined()
   })
 
   it('returns NOT_SUPPORTED, FAILED, and PARTIAL_SUCCESS results instead of throwing', async () => {

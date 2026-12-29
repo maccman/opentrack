@@ -239,12 +239,8 @@ switch (result.status) {
     // Every deletion-capable destination deleted the users' current data.
     break
   case 'RUNNING':
-    // BigQuery rows are still in the streaming buffer. Deletion is idempotent:
-    // re-issue the same call after result.retryAfterSeconds.
-    break
-  case 'FAILED':
-  case 'PARTIAL_SUCCESS':
-    // One or more destinations failed — retry. result.destinations says which.
+    // Accepted but not finished. The deployment retries it in the background, so
+    // don't send it again. result.destinations says what is still open.
     break
   case 'NOT_SUPPORTED':
     // No configured destination supports deletion.
@@ -252,10 +248,13 @@ switch (result.status) {
 }
 ```
 
+Deployments older than the background retry leave it to you: they return `RUNNING` with
+`result.retryAfterSeconds`, `FAILED` or `PARTIAL_SUCCESS`, and you send the same call again.
+
 Well-formed outcomes (including failures) are returned as results — branch on `result.status` and
 inspect `result.destinations` for per-destination detail. Rejected requests (wrong secret, invalid
 input, misconfigured deployment) throw a `RegulationRequestError` with the HTTP `status` and a
-machine-readable `code`. Deletion is point-in-time and stateless: stop sending the users' events
+machine-readable `code`. OpenTrack keeps no suppression list: stop sending the users' events
 before regulating, and expect later events to recreate them.
 
 #### Direct Browser Usage (Script Tag)
